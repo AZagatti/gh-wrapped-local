@@ -27,7 +27,7 @@ query($login: String!, $from: DateTime!, $to: DateTime!) {
       }
     }
     repositories(first: 100, orderBy: {field: STARGAZERS, direction: DESC}) {
-      nodes { stargazerCount primaryLanguage { name } }
+      nodes { isPrivate stargazerCount primaryLanguage { name } }
     }
   }
 }`;
@@ -38,17 +38,28 @@ const LANG_COLORS = ["#d4ff3f", "#ff4fb4", "#c9b6ff", "#ff6b1a", "#2f3cff"];
 const GREENS = ["#14261a", "#1d4a29", "#22803a", "#2fb54e", "#3ee063"];
 const MIN_YEAR_COMMITS = 3;
 
+const USAGE = "Usage: node wrapped.mjs [--user <login>] [--year <yyyy>] [--public-only] [--out <dir>]";
+
+/** The default year is the local one, so a card made on Dec 31 evening is not for the next UTC year. */
 function parseArgs(argv) {
-  const opts = { year: new Date().getUTCFullYear(), publicOnly: false, out: "out" };
+  const thisYear = new Date().getFullYear();
+  const opts = { year: thisYear, publicOnly: false, out: "out" };
+  const value = (i, flag) => {
+    const v = argv[i];
+    if (v === undefined || v.startsWith("--")) throw new Error(`${flag} needs a value. ${USAGE}`);
+    return v;
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--user") opts.user = argv[++i];
-    else if (a === "--year") opts.year = Number(argv[++i]);
+    if (a === "--user") opts.user = value(++i, a);
+    else if (a === "--year") opts.year = Number(value(++i, a));
     else if (a === "--public-only") opts.publicOnly = true;
-    else if (a === "--out") opts.out = argv[++i];
+    else if (a === "--out") opts.out = value(++i, a);
     else if (a === "--help" || a === "-h") opts.help = true;
-    else throw new Error(`Unknown option: ${a}`);
+    else throw new Error(`Unknown option: ${a}. ${USAGE}`);
   }
+  if (!Number.isInteger(opts.year) || opts.year < 2008 || opts.year > thisYear)
+    throw new Error(`--year must be between 2008 and ${thisYear}.`);
   return opts;
 }
 
@@ -68,8 +79,10 @@ async function graphql(token, query, variables) {
     headers: { Authorization: `bearer ${token}`, "Content-Type": "application/json", "User-Agent": "gh-wrapped-local" },
     body: JSON.stringify({ query, variables }),
   });
-  const body = await res.json();
-  if (!res.ok || body.errors) throw new Error(JSON.stringify(body.errors ?? body));
+  const text = await res.text();
+  let body;
+  try { body = JSON.parse(text); } catch { throw new Error(`GitHub answered ${res.status}: ${text.slice(0, 200)}`); }
+  if (!res.ok || body.errors) throw new Error(body.errors?.map((e) => e.message).join("; ") ?? body.message ?? text);
   return body.data;
 }
 
@@ -93,7 +106,7 @@ function topLanguages(user, publicOnly) {
     }
   }
   if (Object.keys(sizes).length === 0) {
-    for (const repo of user.repositories.nodes)
+    for (const repo of ownRepos(user, publicOnly))
       if (repo.primaryLanguage) sizes[repo.primaryLanguage.name] = (sizes[repo.primaryLanguage.name] || 0) + 1;
   }
   return toPercents(Object.entries(sizes).map(([name, size]) => ({ name, size })));
@@ -128,6 +141,16 @@ function commitRank(total) {
   return { rank: `Top ${percent}%`, power };
 }
 
+function ownRepos(user, publicOnly) {
+  return user.repositories.nodes.filter((r) => !publicOnly || !r.isPrivate);
+}
+
+/** Index of the largest value, or -1 when all are zero, so an empty year shows no "best" month or day. */
+function argmax(values) {
+  const max = Math.max(...values);
+  return max > 0 ? values.indexOf(max) : -1;
+}
+
 function computeStats(user, year, to, publicOnly) {
   const fromDay = `${year}-01-01`;
   const toDay = to.toISOString().slice(0, 10);
@@ -145,8 +168,8 @@ function computeStats(user, year, to, publicOnly) {
     streak = d.contributionCount > 0 ? streak + 1 : 0;
     longestStreak = Math.max(longestStreak, streak);
   }
-  const bestMonth = monthly.indexOf(Math.max(...monthly));
-  const bestDay = weekly.indexOf(Math.max(...weekly));
+  const bestMonth = argmax(monthly);
+  const bestDay = argmax(weekly);
 
   return {
     login: user.login,
@@ -155,14 +178,19 @@ function computeStats(user, year, to, publicOnly) {
     totalCommits,
     longestStreak,
     ...commitRank(totalCommits),
-    bestMonth: MONTHS[bestMonth],
-    bestDay: WEEKDAYS[bestDay],
-    stars: user.repositories.nodes.reduce((s, r) => s + r.stargazerCount, 0),
+    bestMonth: MONTHS[bestMonth] ?? "None",
+    bestDay: WEEKDAYS[bestDay] ?? "None",
+    stars: ownRepos(user, publicOnly).reduce((s, r) => s + r.stargazerCount, 0),
     languages: topLanguages(user, publicOnly),
-    privateContributionsHidden: user.contributionsCollection.restrictedContributionsCount,
+    restrictedContributions: user.contributionsCollection.restrictedContributionsCount,
     monthly,
     days,
   };
+}
+
+/** GitHub restricts logins and language names today; escaping keeps the card safe if that changes. */
+function esc(value) {
+  return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
 function renderHtml(s) {
@@ -183,6 +211,7 @@ function renderHtml(s) {
   }
   if (week.length) weeks.push(week);
   while (weeks.length < 53) weeks.push([]);
+  const cell = Math.min(11.6, (824 - 4 * (weeks.length - 1)) / weeks.length);
   const grid = weeks.map((w) => `<div class="col">${Array.from({ length: 7 }, (_, i) =>
     `<b style="background:${GREENS[w[i] ? level(w[i].contributionCount) : 0]}"></b>`).join("")}</div>`).join("");
 
@@ -211,26 +240,26 @@ body{width:900px;height:1600px;background:#0b0b0b;color:#f4f1ea;font-family:"Jet
 .power{border:2px solid #f4f1ea;border-radius:32px;display:flex;justify-content:space-between;align-items:center;padding:20px 32px;margin-top:40px}
 .grid{display:flex;gap:4px;margin-top:22px}
 .col{display:flex;flex-direction:column;gap:4px}
-.col b{width:11.6px;height:11.6px;border-radius:3px}
+.col b{width:${cell}px;height:${cell}px;border-radius:3px}
 .foot{position:absolute;left:38px;right:38px;bottom:42px;display:flex;justify-content:space-between;align-items:center}
 </style></head><body>
-<div class="head"><img src="${s.avatarUrl}">
-<div><h1 class="big">My ${s.year}</h1><div class="handle">@${s.login} <span class="pill">${s.rank}</span></div></div></div>
+<div class="head"><img src="${esc(s.avatarUrl)}">
+<div><h1 class="big">My ${s.year}</h1><div class="handle">@${esc(s.login)} <span class="pill">${s.rank}</span></div></div></div>
 <div class="row" style="height:372px">
  <div class="card" style="flex:1.37;background:#d4ff3f"><div class="lbl">COMMITS</div><div class="big" style="font-size:120px;margin-top:20px">${s.totalCommits.toLocaleString("en-US")}</div><div class="bars">${bars}</div></div>
  <div class="card" style="flex:1;background:#ff4fb4"><div class="lbl">STREAK</div><div class="big" style="font-size:130px;line-height:1;margin-top:40px">${s.longestStreak}</div><div class="big" style="font-size:32px;letter-spacing:0">days in a row</div><div class="dots">${"<i></i>".repeat(7)}</div></div>
 </div>
 <div class="row" style="height:252px">
  <div class="card" style="flex:1.15;background:#c9b6ff"><div class="lbl">BEST MONTH</div><div class="big" style="font-size:36px;letter-spacing:0;position:absolute;bottom:42px">${s.bestMonth}</div></div>
- <div class="card" style="flex:1;background:#ff6b1a"><div class="lbl">BEST DAY</div><div class="big" style="font-size:66px;position:absolute;bottom:34px">${s.bestDay.slice(0, 3)}</div></div>
+ <div class="card" style="flex:1;background:#ff6b1a"><div class="lbl">BEST DAY</div><div class="big" style="font-size:66px;position:absolute;bottom:34px">${s.bestDay === "None" ? "None" : s.bestDay.slice(0, 3)}</div></div>
  <div class="card" style="flex:1;background:#2f3cff;color:#f4f1ea"><div class="lbl">STARS</div><div style="position:absolute;right:30px;top:24px;font-size:70px">✦</div><div class="big" style="font-size:72px;position:absolute;bottom:30px">${s.stars.toLocaleString("en-US")}</div></div>
 </div>
-<div style="margin-top:46px;display:flex;justify-content:space-between;align-items:center"><span class="lbl">LANGUAGES</span><span class="big" style="font-size:40px;letter-spacing:0">${langs[0]?.name ?? ""}</span></div>
+<div style="margin-top:46px;display:flex;justify-content:space-between;align-items:center"><span class="lbl">LANGUAGES</span><span class="big" style="font-size:40px;letter-spacing:0">${esc(langs[0]?.name ?? "")}</span></div>
 <div class="langbar">${langs.map((l, i) => `<i style="width:${l.percent}%;background:${LANG_COLORS[i]}"></i>`).join("")}</div>
-<div class="legend">${langs.map((l, i) => `<span style="--c:${LANG_COLORS[i]}">${l.name} ${l.percent}%</span>`).join("")}</div>
+<div class="legend">${langs.map((l, i) => `<span style="--c:${LANG_COLORS[i]}">${esc(l.name)} ${l.percent}%</span>`).join("")}</div>
 <div class="power"><span class="lbl">POWER LEVEL</span><span class="big" style="font-size:44px;letter-spacing:0">${s.power}</span></div>
 <div class="grid">${grid}</div>
-<div class="foot"><span style="font-size:30px">github.com/${s.login}</span><span class="lbl">WRAPPED ${s.year}</span></div>
+<div class="foot"><span style="font-size:30px">github.com/${esc(s.login)}</span><span class="lbl">WRAPPED ${s.year}</span></div>
 </body></html>`;
 }
 
@@ -256,25 +285,44 @@ function findChrome() {
   return null;
 }
 
-/** A throwaway profile keeps headless Chrome from attaching to (and hanging on) the user's open browser. */
+/**
+ * A throwaway profile keeps headless Chrome from attaching to (and hanging on) the user's open browser.
+ * Chrome on macOS can exit non-zero after writing the PNG, so a fresh PNG counts as success.
+ */
 function screenshot(chrome, htmlPath, pngPath) {
   const profile = mkdtempSync(join(tmpdir(), "gh-wrapped-"));
+  rmSync(pngPath, { force: true });
   try {
     execFileSync(chrome, [
       "--headless=new", "--disable-gpu", "--hide-scrollbars", `--user-data-dir=${profile}`,
       "--window-size=900,1600", "--virtual-time-budget=8000", `--screenshot=${pngPath}`, pathToFileURL(htmlPath).href,
-    ], { stdio: "ignore", timeout: 60_000 });
+    ], { stdio: ["ignore", "ignore", "pipe"], timeout: 60_000 });
   } catch (e) {
-    if (!existsSync(pngPath)) throw e;
+    if (!existsSync(pngPath)) {
+      const stderr = e.stderr?.toString().trim().split("\n").slice(-5).join("\n");
+      throw new Error(`The browser could not render ${htmlPath}. Open it by hand.\n${stderr ?? e.message}`);
+    }
   } finally {
     rmSync(profile, { recursive: true, force: true });
   }
 }
 
+/**
+ * Contributions to repos the token cannot open (an org that enforces SAML SSO, or that has not
+ * approved the GitHub CLI app) count in the total but carry no repo, so they add no languages.
+ */
+function restrictedWarning(count) {
+  return `\nWarning: ${count} contributions are in repositories this token cannot read, so their languages are missing.
+If they are in an organization that uses SSO, open the organization on github.com to start an SSO session,
+then run \`gh auth refresh\` so the GitHub CLI is authorized again with that session.
+If the organization restricts OAuth apps, request approval: Settings > Applications > Authorized OAuth Apps >
+GitHub CLI > Request access. For a classic token, click "Configure SSO" next to it at https://github.com/settings/tokens.`;
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
-    console.log("Usage: node wrapped.mjs [--user <login>] [--year <yyyy>] [--public-only] [--out <dir>]");
+    console.log(USAGE);
     return;
   }
   const token = getToken();
@@ -284,7 +332,6 @@ async function main() {
   const to = new Date() < yearEnd ? new Date() : yearEnd;
 
   const { user } = await graphql(token, QUERY, { login, from: from.toISOString(), to: to.toISOString() });
-  if (!user) throw new Error(`User not found: ${login}`);
   const stats = computeStats(user, opts.year, to, opts.publicOnly);
 
   const outDir = resolve(opts.out);
@@ -294,6 +341,7 @@ async function main() {
   writeFileSync(`${base}.json`, JSON.stringify(summary, null, 2));
   writeFileSync(`${base}.html`, renderHtml(stats));
   console.log(JSON.stringify(summary, null, 2));
+  if (stats.restrictedContributions > 0) console.error(restrictedWarning(stats.restrictedContributions));
 
   const chrome = findChrome();
   if (!chrome) {

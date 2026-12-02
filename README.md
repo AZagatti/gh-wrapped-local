@@ -26,9 +26,9 @@ Open this folder in Claude Code, Codex, Cursor or any coding agent and say:
 
 | Flag | Default | What it does |
 | --- | --- | --- |
-| `--user <login>` | the logged-in `gh` user | Card for another user (only their public data) |
+| `--user <login>` | the logged-in `gh` user | Card for another user |
 | `--year <yyyy>` | current year | Year to summarise, up to today |
-| `--public-only` | off | Ignore private repos for languages, to compare with the public site |
+| `--public-only` | off | Ignore private repos for languages and stars, to compare with the public site |
 | `--out <dir>` | `out` | Output folder |
 
 ## Token
@@ -39,15 +39,17 @@ The script uses `GITHUB_TOKEN` when set, otherwise `gh auth token`. Without the 
 GITHUB_TOKEN=ghp_xxx node wrapped.mjs
 ```
 
-The token only reads. It never leaves your machine except to call `api.github.com`.
+The script only reads, and sends the token nowhere but `api.github.com`.
 
 ## Why the numbers differ from git-wrapped.com
 
-The site queries GitHub with its own token, which cannot see your private repositories. Commit counts mostly match, since GitHub's contribution calendar already includes private contributions when your profile shows them. Languages are where the two differ: the site weighs only public repos. Run with `--public-only` to reproduce the site's languages.
+Languages are where the two differ. `--public-only` drops private repos and reproduces the site's languages exactly, so the site weighs only public repos. The commit total comes from GitHub's contribution calendar on both sides.
+
+If the script warns that some contributions are in repositories the token cannot read, they are usually in an organization that enforces SSO or restricts OAuth apps. They still count in the total but add no languages; the warning says how to authorize the token.
 
 ## How each number is computed
 
-- **Commits**: total contributions in the year from GitHub's contribution calendar (commits, PRs, issues and reviews).
+- **Commits**: GitHub's contribution total for the year, as on the site, so it also counts PRs, issues and reviews.
 - **Streak**: the longest run of consecutive days with at least one contribution.
 - **Best month / best day**: the month and weekday with the most contributions.
 - **Stars**: stars on the first 100 repositories GitHub returns for you, sorted by stars.
