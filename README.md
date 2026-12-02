@@ -29,6 +29,7 @@ Open this folder in Claude Code, Codex, Cursor or any coding agent and say:
 | `--user <login>` | the logged-in `gh` user | Card for another user |
 | `--year <yyyy>` | current year | Year to summarise, up to today |
 | `--public-only` | off | Ignore private repos for languages and stars, to compare with the public site |
+| `--by-lines` | off | Languages by the lines you added this year, in the repos GitHub lists for your token. Clones them, needs `git` |
 | `--out <dir>` | `out` | Output folder |
 
 ## Token
@@ -39,13 +40,17 @@ The script uses `GITHUB_TOKEN` when set, otherwise `gh auth token`. Without the 
 GITHUB_TOKEN=ghp_xxx node wrapped.mjs
 ```
 
-The script only reads, and sends the token nowhere but `api.github.com`.
+A `gh` login can lack `read:user`. GitHub then hides your private repos from the contributions list, and the languages come from public repos only. `gh auth status` shows the scopes, and `gh auth refresh -h github.com -s read:user` adds it.
+
+The script only reads, and sends the token nowhere but `api.github.com`. With `--by-lines` it also sends it to `github.com`, to clone your repos.
 
 ## Why the numbers differ from git-wrapped.com
 
 Languages are where the two differ. `--public-only` drops private repos and reproduces the site's languages exactly, so the site weighs only public repos. The commit total comes from GitHub's contribution calendar on both sides.
 
 If the script warns that some contributions are in repositories the token cannot read, they are usually in an organization that enforces SSO or restricts OAuth apps. They still count in the total but add no languages; the warning says how to authorize the token.
+
+The default languages weigh each repo by all the code in it, whoever wrote it, as the site does. `--by-lines` is a different metric: it counts the lines you added.
 
 ## How each number is computed
 
@@ -54,6 +59,7 @@ If the script warns that some contributions are in repositories the token cannot
 - **Best month / best day**: the month and weekday with the most contributions.
 - **Stars**: stars on the first 100 repositories GitHub returns for you, sorted by stars.
 - **Languages**: every repo you committed to this year adds its languages by share of code, weighted by the square root of your commits there, so one busy repo does not hide the rest. Top 5, rounded to sum 100%.
+- **Languages with `--by-lines`**: the lines your own commits added this year, per language. The script takes the repos GitHub lists for your token (yours, the ones you collaborate on and your organizations') plus the up to 100 repos in your contributions list. It asks each one for your commits on the default branch and reads their diffs from a temporary shallow clone that starts at the year. It counts code and markup, as GitHub's language bar does, so Markdown, JSON and YAML stay out. It skips merge commits, dependency and build folders, generated and minified files, and any commit that adds more than 20,000 lines of code, which is an import and not something you typed. A repo it cannot read or clone is named in the output and left out, and an organization that blocks your token is blocked here too. With `--user`, only public repos count. It clones every repo you committed to, two at a time, so it uses disk and network and can take a few minutes. Each clone is deleted once it is read, and on Ctrl-C.
 - **Rank and power level**: thresholds on the commit total, the same ones the git-wrapped.com card uses.
 
 | Commits | Rank | Power level |
