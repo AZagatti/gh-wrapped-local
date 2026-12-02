@@ -92,16 +92,37 @@ async function graphql(token, query, variables) {
 }
 
 const apiHeaders = (token) => ({ Authorization: `bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "gh-wrapped-local" });
+const RATE_LIMIT_RETRIES = 3;
+const SECONDARY_LIMIT_WAIT_MS = 60_000;
 
-/** One REST page. A missing or empty repo answers null; a repo the token is denied throws, so the caller can name it. */
-async function rest(token, path) {
+/** How long GitHub asks us to wait, in ms, or null when the answer is not a rate limit. */
+function rateLimitWait(res, text) {
+  if (res.status !== 403 && res.status !== 429) return null;
+  if (res.headers.has("retry-after")) return Number(res.headers.get("retry-after")) * 1000;
+  if (res.headers.get("x-ratelimit-remaining") === "0")
+    return Math.max(0, Number(res.headers.get("x-ratelimit-reset")) * 1000 - Date.now()) + 1000;
+  return res.status === 429 || /secondary rate limit/i.test(text) ? SECONDARY_LIMIT_WAIT_MS : null;
+}
+
+/**
+ * One REST call. An empty repo (409) answers null. A repo the token is refused (403), or that is
+ * gone (404), throws with `denied`, so the caller can name it. A rate limit waits and tries again.
+ * Anything else, a 5xx included, stops the run: a card built on half the repos would be wrong.
+ */
+async function rest(token, path, attempt = 0) {
   const res = await fetch(`https://api.github.com/${path}`, { headers: apiHeaders(token) });
   if (res.ok) return res.json();
-  if (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after") || res.status === 429)
-    throw new Error("GitHub API rate limit reached. Wait for it to reset and run again.");
   if (res.status === 401) throw new Error("Bad credentials");
-  if (res.status === 404 || res.status === 409) return null;
-  throw Object.assign(new Error(`GitHub answered ${res.status} for ${path}`), { denied: true });
+  if (res.status === 409) return null;
+  const wait = rateLimitWait(res, await res.text());
+  if (wait !== null) {
+    if (attempt >= RATE_LIMIT_RETRIES) throw new Error("GitHub API rate limit reached. Wait for it to reset and run again.");
+    console.error(`GitHub rate limit reached, waiting ${Math.ceil(wait / 1000)}s...`);
+    await new Promise((done) => setTimeout(done, wait));
+    return rest(token, path, attempt + 1);
+  }
+  const error = new Error(`GitHub answered ${res.status} for ${path}`);
+  throw Object.assign(error, { denied: res.status === 403 || res.status === 404 });
 }
 
 /** Every page of a REST list, until `keepGoing` says a page is past what we need. */
@@ -151,12 +172,6 @@ function languageOf(path) {
   return file.includes(".") && Object.hasOwn(LANG_BY_EXT, ext) ? LANG_BY_EXT[ext] : null;
 }
 
-/** `git log --numstat` prints a rename as `a/{old => new}/c` or `old => new`: keep the new path. */
-function newPath(path) {
-  if (!path.includes(" => ")) return path;
-  return path.includes("{") ? path.replace(/\{.* => (.*)\}/, "$1").replace("//", "/") : path.split(" => ")[1];
-}
-
 /** Repos the user may have committed to in the year: everything the token lists, plus what the contributions API names. */
 async function candidateRepos(token, user, isViewer, from) {
   const path = isViewer
@@ -170,71 +185,109 @@ async function candidateRepos(token, user, isViewer, from) {
   return repos;
 }
 
-/**
- * Lines the commits in `shas` added, per language, read from a clone that starts at `from`.
- * `counted` holds the commits already read from another repo, so a fork and its upstream count once.
- */
-async function addedLines(token, repo, shas, counted, from) {
-  const dir = mkdtempSync(join(tmpdir(), "gh-wrapped-repo-"));
+const REST_CONCURRENCY = 4;
+const CLONE_CONCURRENCY = 2;
+const GIT_TIMEOUT_MS = 10 * 60_000;
+const GIT_MAX_BUFFER = 64 * 2 ** 20;
+const tempDirs = new Set();
+const gitChildren = new Set();
+
+/** Ctrl-C skips `finally`, so the clones of private repos are removed here too. */
+function removeClonesOnExit() {
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => {
+      for (const child of gitChildren) child.kill();
+      for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+      process.exit(1);
+    });
+  }
+}
+
+/** One git command with the token as a header for github.com only, a time limit and a bounded output. */
+async function git(token, args, input) {
   const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
-  const opts = {
-    maxBuffer: 2 ** 30,
+  const running = run("git", args, {
+    maxBuffer: GIT_MAX_BUFFER,
+    timeout: GIT_TIMEOUT_MS,
     env: {
       ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "1",
       GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}`,
     },
-  };
-  const url = `https://github.com/${repo}.git`;
-  try {
-    const clone = ["clone", "--quiet", "--bare", "--single-branch", "--no-tags"];
-    await run("git", [...clone, `--shallow-since=${from.toISOString()}`, url, dir], opts);
-    // The oldest commits of a shallow clone have no parent to diff against, so they look like they added
-    // the whole repo. One more level of history gives the year's commits a parent, and the new edge is skipped.
-    // Some repos refuse to deepen ("error in object: unshallow"): those get their full history instead.
-    const shallowFile = join(dir, "shallow");
-    if (existsSync(shallowFile)) {
-      await run("git", ["--git-dir", dir, "fetch", "--quiet", "--deepen=1", "origin", "HEAD"], opts).catch(async () => {
-        rmSync(dir, { recursive: true, force: true });
-        await run("git", [...clone, url, dir], opts);
-      });
+  });
+  gitChildren.add(running.child);
+  if (input !== undefined) running.child.stdin.end(input);
+  try { return (await running).stdout; } finally { gitChildren.delete(running.child); }
+}
+
+/**
+ * `git log --numstat -z` as [sha, [[path, added]]]. Each commit is `\x01<sha>\0`, then one
+ * `added\tdeleted\tpath\0` per file. A rename leaves the path empty and puts `old\0new\0` after it.
+ */
+function parseNumstat(stdout) {
+  return stdout.split("\x01").filter(Boolean).map((commit) => {
+    const [sha, ...fields] = commit.split("\0");
+    const files = [];
+    for (let i = 0; i < fields.length; i++) {
+      const [added, deleted, path] = fields[i].trimStart().split("\t");
+      if (deleted === undefined) continue;
+      files.push([path || fields[i += 2], added === "-" ? 0 : Number(added)]);
     }
-    const edge = new Set(existsSync(shallowFile) ? readFileSync(shallowFile, "utf8").split("\n") : []);
-    // quotepath off, or git escapes accented file names and their extension is lost.
-    const { stdout } = await run("git", ["--git-dir", dir, "-c", "core.quotepath=false", "log", "--no-merges", "-M", "--numstat", "--format=%x01%H"], opts);
-    const lines = {};
-    for (const commit of stdout.split("\x01")) {
-      const [sha, ...files] = commit.split("\n");
-      if (!shas.has(sha) || edge.has(sha) || counted.has(sha)) continue;
-      counted.add(sha);
-      const own = {};
-      for (const row of files) {
-        const [added, , path] = row.split("\t");
-        const lang = path && added !== "-" ? languageOf(newPath(path)) : null;
-        if (lang) own[lang] = (own[lang] || 0) + Number(added);
-      }
-      if (Object.values(own).reduce((s, n) => s + n, 0) > IMPORT_COMMIT_LINES) continue;
-      for (const [lang, n] of Object.entries(own)) lines[lang] = (lines[lang] || 0) + n;
-    }
-    return lines;
-  } catch {
-    return null;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    return [sha, files];
+  });
+}
+
+/** The files of one commit from the API, for a commit the shallow clone cannot diff. */
+async function commitFiles(token, repo, sha) {
+  const files = [];
+  for (let page = 1; ; page++) {
+    const commit = await rest(token, `repos/${repo}/commits/${sha}?per_page=100&page=${page}`);
+    const batch = commit?.files ?? [];
+    files.push(...batch.map((f) => [f.filename, f.additions]));
+    if (batch.length < 100) return files;
   }
 }
 
 /**
- * Languages by the lines the user added in the year. The contributions API weighs a repo by all the
- * code in it, whoever wrote it, and can leave private and organization repos out. This asks each repo
- * for the user's own commits on the default branch and reads their diffs from a temporary clone.
+ * The user's commits in one repo as [sha, [[path, added]]], read from a shallow clone that starts at `from`.
+ * The oldest commits of a shallow clone have no parent to diff against, so they would look like they
+ * added the whole repo. Those few are read from the API instead. Null when the repo cannot be cloned.
+ */
+async function authoredChanges(token, repo, shas, from) {
+  const dir = mkdtempSync(join(tmpdir(), "gh-wrapped-repo-"));
+  tempDirs.add(dir);
+  try {
+    const url = `https://github.com/${repo}.git`;
+    await git(token, ["clone", "--quiet", "--bare", "--single-branch", "--no-tags", `--shallow-since=${from.toISOString()}`, url, dir]);
+    const shallowFile = join(dir, "shallow");
+    const edge = new Set(existsSync(shallowFile) ? readFileSync(shallowFile, "utf8").split("\n") : []);
+    const cloned = new Set((await git(token, ["--git-dir", dir, "rev-list", "HEAD"])).split("\n"));
+    const inClone = [...shas].filter((sha) => cloned.has(sha) && !edge.has(sha));
+    const onEdge = [...shas].filter((sha) => edge.has(sha));
+    const log = ["--git-dir", dir, "log", "--no-walk=unsorted", "--stdin", "-M", "--numstat", "-z", "--format=%x01%H"];
+    const changes = inClone.length ? parseNumstat(await git(token, log, inClone.join("\n"))) : [];
+    for (const sha of onEdge) changes.push([sha, await commitFiles(token, repo, sha)]);
+    return changes;
+  } catch {
+    return null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    tempDirs.delete(dir);
+  }
+}
+
+/**
+ * Languages by the lines the user added in the year. The default weighs a repo by all the code in it,
+ * whoever wrote it. This asks each repo for the user's own commits on the default branch and reads
+ * their diffs from a temporary clone.
  */
 async function languagesByLines(token, user, isViewer, from, to, publicOnly) {
   try { execFileSync("git", ["--version"], { stdio: "ignore" }); } catch { throw new Error("--by-lines needs git on your PATH."); }
+  removeClonesOnExit();
   // Another user's card only shows what anyone can see, whatever this token can read.
   const repos = [...await candidateRepos(token, user, isViewer, from)].filter(([, isPrivate]) => !isPrivate || (isViewer && !publicOnly));
   const range = `author=${user.login}&since=${from.toISOString()}&until=${to.toISOString()}`;
   const skipped = [];
-  const authored = (await pool(repos, 8, async ([repo]) => {
+  const authored = (await pool(repos, REST_CONCURRENCY, async ([repo]) => {
     const commits = await restAll(token, `repos/${repo}/commits?${range}`).catch((e) => {
       if (!e.denied) throw e;
       skipped.push(repo);
@@ -245,14 +298,28 @@ async function languagesByLines(token, user, isViewer, from, to, publicOnly) {
 
   console.error(`Counting your lines in ${authored.length} repos...`);
   const totals = {};
-  const counted = new Set();
-  await pool(authored, 4, async ({ repo, shas }) => {
-    const lines = await addedLines(token, repo, shas, counted, from);
-    if (!lines) { skipped.push(repo); return; }
-    for (const [lang, n] of Object.entries(lines)) totals[lang] = (totals[lang] || 0) + n;
+  const seen = new Set();
+  let reposRead = 0, commitsCounted = 0;
+  await pool(authored, CLONE_CONCURRENCY, async ({ repo, shas }) => {
+    const changes = await authoredChanges(token, repo, shas, from);
+    if (!changes) { skipped.push(repo); return; }
+    reposRead++;
+    for (const [sha, files] of changes) {
+      // A fork and its upstream hold the same commits: the first repo read counts them.
+      if (seen.has(sha)) continue;
+      seen.add(sha);
+      const added = {};
+      for (const [path, lines] of files) {
+        const lang = languageOf(path);
+        if (lang) added[lang] = (added[lang] || 0) + lines;
+      }
+      if (Object.values(added).reduce((sum, n) => sum + n, 0) > IMPORT_COMMIT_LINES) continue;
+      commitsCounted++;
+      for (const [lang, n] of Object.entries(added)) totals[lang] = (totals[lang] || 0) + n;
+    }
   });
   if (skipped.length) console.error(`Left out, could not read: ${skipped.join(", ")}`);
-  return { totals, repos: authored.length - skipped.length, commits: counted.size, skipped };
+  return { totals, repos: reposRead, commits: commitsCounted, skipped };
 }
 
 /**
@@ -423,7 +490,7 @@ body{width:900px;height:1600px;background:#0b0b0b;color:#f4f1ea;font-family:"Jet
  <div class="card" style="flex:1;background:#ff6b1a"><div class="lbl">BEST DAY</div><div class="big" style="font-size:66px;position:absolute;bottom:34px">${s.bestDay === "None" ? "None" : s.bestDay.slice(0, 3)}</div></div>
  <div class="card" style="flex:1;background:#2f3cff;color:#f4f1ea"><div class="lbl">STARS</div><div style="position:absolute;right:30px;top:24px;font-size:70px">✦</div><div class="big" style="font-size:72px;position:absolute;bottom:30px">${s.stars.toLocaleString("en-US")}</div></div>
 </div>
-<div style="margin-top:46px;display:flex;justify-content:space-between;align-items:center"><span class="lbl">LANGUAGES</span><span class="big" style="font-size:40px;letter-spacing:0">${esc(langs[0]?.name ?? "")}</span></div>
+<div style="margin-top:46px;display:flex;justify-content:space-between;align-items:center"><span class="lbl">LANGUAGES</span><span class="big" style="font-size:40px;letter-spacing:0">${esc(langs[0]?.name ?? "None")}</span></div>
 <div class="langbar">${langs.map((l, i) => `<i style="width:${l.percent}%;background:${LANG_COLORS[i]}"></i>`).join("")}</div>
 <div class="legend">${langs.map((l, i) => `<span style="--c:${LANG_COLORS[i]}">${esc(l.name)} ${l.percent}%</span>`).join("")}</div>
 <div class="power"><span class="lbl">POWER LEVEL</span><span class="big" style="font-size:44px;letter-spacing:0">${s.power}</span></div>
@@ -485,8 +552,7 @@ function restrictedWarning(count) {
 If they are in an organization that uses SSO, open the organization on github.com to start an SSO session,
 then run \`gh auth refresh\` so the GitHub CLI is authorized again with that session.
 If the organization restricts OAuth apps, request approval: Settings > Applications > Authorized OAuth Apps >
-GitHub CLI > Request access. For a classic token, click "Configure SSO" next to it at https://github.com/settings/tokens.
-GitHub can also leave out repositories the token does read. \`--by-lines\` does not depend on that list.`;
+GitHub CLI > Request access. For a classic token, click "Configure SSO" next to it at https://github.com/settings/tokens.`;
 }
 
 async function main() {
@@ -506,9 +572,8 @@ async function main() {
   if (opts.byLines) {
     const isViewer = !opts.user || opts.user.toLowerCase() === (await graphql(token, "{ viewer { login } }")).viewer.login.toLowerCase();
     const counted = await languagesByLines(token, user, isViewer, from, to, opts.publicOnly);
-    const byLines = toPercents(Object.entries(counted.totals).map(([name, size]) => ({ name, size })));
-    if (byLines.length) stats.languages = byLines;
-    else console.error("No lines found in your commits this year. Keeping the default languages.");
+    stats.languages = toPercents(Object.entries(counted.totals).map(([name, size]) => ({ name, size })));
+    if (!stats.languages.length) console.error("No lines of code found in your commits this year.");
     stats.languagesBy = { lines: counted.totals, repos: counted.repos, commits: counted.commits, skipped: counted.skipped };
   }
 
