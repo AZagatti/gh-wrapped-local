@@ -552,7 +552,9 @@ function restrictedWarning(count) {
 If they are in an organization that uses SSO, open the organization on github.com to start an SSO session,
 then run \`gh auth refresh\` so the GitHub CLI is authorized again with that session.
 If the organization restricts OAuth apps, request approval: Settings > Applications > Authorized OAuth Apps >
-GitHub CLI > Request access. For a classic token, click "Configure SSO" next to it at https://github.com/settings/tokens.`;
+GitHub CLI > Request access. For a classic token, click "Configure SSO" next to it at https://github.com/settings/tokens.
+If your own private repositories are missing too, the token lacks the read:user scope:
+run \`gh auth refresh -h github.com -s read:user\`.`;
 }
 
 async function main() {

@@ -40,6 +40,8 @@ The script uses `GITHUB_TOKEN` when set, otherwise `gh auth token`. Without the 
 GITHUB_TOKEN=ghp_xxx node wrapped.mjs
 ```
 
+A `gh` login can lack `read:user`. GitHub then hides your private repos from the contributions list, and the languages come from public repos only. `gh auth status` shows the scopes, and `gh auth refresh -h github.com -s read:user` adds it.
+
 The script only reads, and sends the token nowhere but `api.github.com`. With `--by-lines` it also sends it to `github.com`, to clone your repos.
 
 ## Why the numbers differ from git-wrapped.com
