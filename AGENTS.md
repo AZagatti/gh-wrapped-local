@@ -8,6 +8,8 @@ The user wants their card as a PNG. Run the steps in order, and stop at the firs
 4. The script prints the stats JSON and then `Card: <path>`. Show the user the PNG at that path. If the output instead says no browser was found, give the user the `.html` path to open, or set `CHROME_PATH` to a Chromium-based browser and rerun.
 5. Tell the user, in one line each: total commits, longest streak, top language, power level. If the output has a `Warning:` about contributions the token cannot read, pass its steps on to the user: those commits are in an organization the token is not authorized for, and their languages are missing.
 
+If the user says the languages look wrong, or the output has the `Warning:` about contributions the token cannot read and its steps do not help, run again with `--by-lines`. It counts the lines the user added this year in every repo the token can read, needs `git` and network access to `github.com`, clones each repo into a temporary folder and can take a few minutes. The card lands in a file ending in `-by-lines.png`.
+
 If the user asks why their languages differ from git-wrapped.com, run again with `--public-only` and compare the two `languages` lists. `--public-only` reproduces the site's languages, so the difference is the user's private repositories, which this script reads with the user's own token.
 
 ## Errors
